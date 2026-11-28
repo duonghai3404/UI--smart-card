@@ -1,0 +1,26 @@
+import { spawnSync } from 'node:child_process';
+import { createPublicKey, verify } from 'node:crypto';
+import { mkdirSync } from 'node:fs';
+import { dirname, join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const directory = dirname(fileURLToPath(import.meta.url));
+const root = resolve(directory, '../..');
+const jar = join(root, '.cache/jcardsim/jcardsim-3.0.5.11.jar');
+const output = join(directory, 'build');
+mkdirSync(output, { recursive: true });
+const compile = spawnSync('javac', ['-cp', jar, '-d', output, join(directory, 'ProbeApplet.java'), join(directory, 'ProbeRunner.java')], { encoding: 'utf8' });
+if (compile.status !== 0) throw new Error(`javac failed: ${compile.stderr}`);
+const run = spawnSync('java', ['-cp', `${jar};${output}`, 'ProbeRunner'], { encoding: 'utf8' });
+if (run.status !== 0) throw new Error(`jCardSim probe failed: ${run.stderr}`);
+const [pointBase64, signatureBase64] = run.stdout.trim().split(/\r?\n/).slice(-2);
+const point = Buffer.from(pointBase64, 'base64');
+const signature = Buffer.from(signatureBase64, 'base64');
+if (point.length !== 65 || point[0] !== 4) throw new Error('Unexpected public point format');
+const publicKey = createPublicKey({ key: { kty: 'EC', crv: 'P-256', x: point.subarray(1, 33).toString('base64url'), y: point.subarray(33).toString('base64url') }, format: 'jwk' });
+const message = Buffer.from('ssc-jcardsim-poc-v1', 'ascii');
+if (!verify('sha256', message, publicKey, signature)) throw new Error('Node rejected jCardSim signature');
+if (verify('sha256', Buffer.from('ssc-jcardsim-poc-v2', 'ascii'), publicKey, signature)) throw new Error('Tampered message accepted');
+console.log('PASS: jCardSim OwnerPIN gate/retry block/reset, P-256 keygen and signature; Node verification; tamper rejection.');
+console.log(`Observed signature length: ${signature.length} bytes (simulator native encoding).`);
+console.log('LIMIT: No production APDU contract, persistence or physical Java Card proof.');

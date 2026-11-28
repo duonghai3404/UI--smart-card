@@ -1,0 +1,47 @@
+# Runtime and secrets
+.env
+.env.*
+!.env.example
+!.env.*.example
+*.pem
+*.key
+*.p12
+*.pfx
+secrets/
+
+# Node / Next
+node_modules/
+.next/
+dist/
+coverage/
+*.tsbuildinfo
+
+# Flutter / Dart
+.dart_tool/
+.flutter-plugins
+.flutter-plugins-dependencies
+build/
+*.iml
+
+# Java / Gradle
+.gradle/
+**/target/
+*.class
+tools/crypto-poc/build/
+tools/jcardsim-poc/build/
+.cache/
+
+# IDE & OS
+.idea/
+.vscode/*
+!.vscode/extensions.json
+.DS_Store
+Thumbs.db
+
+# Local DB and generated logs
+data/
+logs/
+*.log
+.pytest_cache/
+__pycache__/
+*.pyc
