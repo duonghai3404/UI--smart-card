@@ -21,7 +21,7 @@ for (const wallet of state.wallets) {
   const balance = state.ledgerEntries.filter((entry) => entry.ledgerAccountId === account.id).reduce((sum, entry) => sum + (entry.entryType === 'CREDIT' ? BigInt(entry.amount) : -BigInt(entry.amount)), 0n);
   assert.equal(wallet.balance, balance.toString());
 }
-for (const card of state.cards) assert(students.has(card.studentId));
+for (const card of state.cards) assert(card.studentId === null || students.has(card.studentId));
 for (const event of state.auditEvents) assert(students.has(event.studentId) && cards.has(event.cardId));
 for (const event of state.provisioningHistory) assert(cards.has(event.cardId));
 for (const entry of state.ledgerEntries) assert(accounts.has(entry.ledgerAccountId));

@@ -14,8 +14,9 @@ export interface Wallet {
   id: string; studentId: string; currency: 'VND'; status: string; balance: string;
 }
 export interface Card {
-  id: string; studentId: string; cardNumber: string; cardSerial: string;
+  id: string; studentId: string | null; cardNumber: string; cardSerial: string;
   cardType: string; status: CardStatus; issuedAt: string; activatedAt: string | null; isCurrent: boolean;
+  appletAid?: string;
 }
 export interface Transaction {
   id: string; studentId: string; cardId: string | null; walletId: string;
