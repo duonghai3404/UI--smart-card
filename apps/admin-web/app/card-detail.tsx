@@ -2,8 +2,17 @@
 
 import { useState, type ReactNode } from 'react';
 import type { Card, DemoData, Student } from '../lib/mock-types';
-import type { CardLifecycleAction } from '../lib/demo-store';
-import { DEFAULT_APPLET_AID } from '../lib/simulator-api';
+import {
+  BackendApiError,
+  DEFAULT_APPLET_AID,
+  getCardPinStatusApi,
+  resetCardApi,
+  scanCardApi,
+  terminateCardSessionApi,
+  updateCardStatusApi,
+} from '../lib/backend-api';
+
+type CardLifecycleAction = 'SUSPEND' | 'REACTIVATE' | 'REVOKE';
 
 const REASON_OPTIONS: Record<CardLifecycleAction, { value: string; label: string }[]> = {
   SUSPEND: [
@@ -25,7 +34,6 @@ const REASON_OPTIONS: Record<CardLifecycleAction, { value: string; label: string
 export function CardDetailContent({
   card,
   owner,
-  data,
   formatDate,
   renderBadge,
   onCardUpdated,
@@ -37,41 +45,12 @@ export function CardDetailContent({
   renderBadge: (value: string) => ReactNode;
   onCardUpdated: (notice: string) => void;
 }) {
-  const [assignStudentId, setAssignStudentId] = useState('');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
+  const [actionResult, setActionResult] = useState('');
   const [pendingAction, setPendingAction] = useState<CardLifecycleAction | null>(null);
   const [reason, setReason] = useState('');
   const [note, setNote] = useState('');
-
-  const eligibleStudents = data.students.filter(
-    (item) =>
-      item.status === 'ACTIVE' &&
-      !data.cards.some((existing) => existing.studentId === item.id && existing.isCurrent),
-  );
-
-  async function handleAssignStudent() {
-    if (!assignStudentId) return;
-    setBusy(true);
-    setError('');
-    try {
-      const res = await fetch(`/api/mock/cards/${card.id}`, {
-        method: 'PATCH',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ studentId: assignStudentId }),
-      });
-      const body = (await res.json()) as { error?: string };
-      if (!res.ok) throw new Error(body.error ?? 'Không thể gán sinh viên cho thẻ.');
-      const target = eligibleStudents.find((item) => item.id === assignStudentId);
-      onCardUpdated(
-        `Đã gán thẻ ${card.cardNumber} cho sinh viên ${target?.studentCode ?? assignStudentId}.`,
-      );
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Không thể gán sinh viên cho thẻ.');
-    } finally {
-      setBusy(false);
-    }
-  }
 
   function openLifecycleConfirm(action: CardLifecycleAction) {
     setPendingAction(action);
@@ -85,17 +64,7 @@ export function CardDetailContent({
     setBusy(true);
     setError('');
     try {
-      const res = await fetch(`/api/mock/cards/${card.id}`, {
-        method: 'PATCH',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          action: pendingAction,
-          reason,
-          note: note.trim() || undefined,
-        }),
-      });
-      const body = (await res.json()) as { error?: string };
-      if (!res.ok) throw new Error(body.error ?? 'Không thể cập nhật trạng thái thẻ.');
+      await updateCardStatusApi(card.id, pendingAction);
       const actionLabel =
         pendingAction === 'SUSPEND'
           ? 'tạm dừng'
@@ -104,7 +73,33 @@ export function CardDetailContent({
             : 'thu hồi';
       onCardUpdated(`Đã ${actionLabel} thẻ ${card.cardNumber} (lý do: ${reason}).`);
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Không thể cập nhật trạng thái thẻ.');
+      setError(
+        err instanceof BackendApiError
+          ? `[${err.code}] ${err.message}`
+          : err instanceof Error
+            ? err.message
+            : 'Không thể cập nhật trạng thái thẻ.',
+      );
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function runCardBackendOp(fn: () => Promise<string>) {
+    setBusy(true);
+    setError('');
+    setActionResult('');
+    try {
+      const msg = await fn();
+      setActionResult(msg);
+    } catch (err) {
+      setError(
+        err instanceof BackendApiError
+          ? `[${err.code}] ${err.message}`
+          : err instanceof Error
+            ? err.message
+            : 'Thao tác thẻ qua Backend thất bại.',
+      );
     } finally {
       setBusy(false);
     }
@@ -114,7 +109,9 @@ export function CardDetailContent({
     <>
       <dl className="detail-grid">
         <dt>Sinh viên</dt>
-        <dd>{owner ? `${owner.fullName} · ${owner.studentCode}` : 'Chưa gán sinh viên (phôi thẻ trống)'}</dd>
+        <dd>{owner ? `${owner.fullName} · ${owner.studentCode}` : card.studentId ?? '—'}</dd>
+        <dt>Card ID (UUID)</dt>
+        <dd className="mono">{card.id}</dd>
         <dt>Loại thẻ</dt>
         <dd>{card.cardType}</dd>
         <dt>Applet AID</dt>
@@ -129,22 +126,9 @@ export function CardDetailContent({
         <dd>{card.isCurrent ? 'Có' : 'Không'}</dd>
       </dl>
 
-      {!owner && card.status !== 'REVOKED' && (
-        <div className="student-form" style={{ marginTop: 14 }}>
-          <label>
-            Gán phôi thẻ cho sinh viên
-            <select
-              value={assignStudentId}
-              onChange={(event) => setAssignStudentId(event.target.value)}
-            >
-              <option value="">-- Chọn sinh viên đang hoạt động --</option>
-              {eligibleStudents.map((item) => (
-                <option key={item.id} value={item.id}>
-                  {item.studentCode} · {item.fullName}
-                </option>
-              ))}
-            </select>
-          </label>
+      {actionResult && (
+        <div className="notice" role="status" style={{ marginTop: 12 }}>
+          {actionResult}
         </div>
       )}
 
@@ -155,16 +139,61 @@ export function CardDetailContent({
       )}
 
       <div className="detail-actions">
-        {!owner && card.status !== 'REVOKED' && (
-          <button
-            className="primary-button"
-            type="button"
-            disabled={busy || !assignStudentId}
-            onClick={handleAssignStudent}
-          >
-            Gán sinh viên
-          </button>
-        )}
+        <button
+          className="refresh"
+          type="button"
+          disabled={busy || card.status === 'REVOKED'}
+          onClick={() =>
+            runCardBackendOp(async () => {
+              const res = await scanCardApi(card.id);
+              return `Quét thẻ OK · SV=${res.studentId}, PIN validated=${res.cardStatus.pinValidated ? 'Có' : 'Chưa'}, còn ${res.cardStatus.attemptsRemaining} lần thử PIN.`;
+            })
+          }
+        >
+          Quét thẻ (BE)
+        </button>
+        <button
+          className="refresh"
+          type="button"
+          disabled={busy || card.status === 'REVOKED'}
+          onClick={() =>
+            runCardBackendOp(async () => {
+              const res = await getCardPinStatusApi(card.id);
+              return `PIN status · Đã xác thực: ${res.pinValidated ? 'Có' : 'Chưa'}, Khóa: ${res.pinBlocked ? 'Có' : 'Không'}, Còn ${res.attemptsRemaining} lần thử.`;
+            })
+          }
+        >
+          Trạng thái PIN
+        </button>
+        <button
+          className="refresh"
+          type="button"
+          disabled={busy || card.status === 'REVOKED'}
+          onClick={() =>
+            runCardBackendOp(async () => {
+              const res = await resetCardApi(card.id, 'RESET_CARD');
+              return `Đã reset thẻ qua Backend (status=${res.simulatorStatus}).`;
+            })
+          }
+        >
+          Reset thẻ
+        </button>
+        <button
+          className="refresh"
+          type="button"
+          disabled={busy || card.status === 'REVOKED'}
+          onClick={() =>
+            runCardBackendOp(async () => {
+              const res = await terminateCardSessionApi(card.id);
+              return `Đã hủy phiên Simulator ${res.sessionId} qua Backend.`;
+            })
+          }
+        >
+          Hủy session
+        </button>
+      </div>
+
+      <div className="detail-actions" style={{ marginTop: 10 }}>
         {card.status === 'ACTIVE' && (
           <button
             className="refresh"
@@ -208,8 +237,8 @@ export function CardDetailContent({
           </strong>
           <p className="form-note" style={{ marginTop: 6 }}>
             {pendingAction === 'REVOKE'
-              ? 'Thao tác thu hồi không thể hoàn tác theo quy trình thông thường; sinh viên sẽ cần cấp thẻ mới.'
-              : `Đối tượng bị ảnh hưởng: ${card.cardNumber}${owner ? ` (${owner.studentCode})` : ''}. Thao tác sẽ được ghi vào nhật ký kiểm toán.`}
+              ? 'Thao tác thu hồi không thể hoàn tác theo quy trình thông thường; phiên Simulator liên quan cũng sẽ bị hủy.'
+              : `Đối tượng bị ảnh hưởng: ${card.cardNumber}${owner ? ` (${owner.studentCode})` : ''}.`}
           </p>
           <div className="student-form" style={{ marginTop: 10 }}>
             <label>

@@ -3,11 +3,13 @@
 import { useState, type FormEvent } from 'react';
 import type { Card, Student } from '../lib/mock-types';
 import {
+  BackendApiError,
   DEFAULT_APPLET_AID,
-  SimulatorApiError,
+  createStudentApi,
+  issueCardApi,
+  updateStudentApi,
   validateJavaCardAid,
-  writeStudentProfileToSimulator,
-} from '../lib/simulator-api';
+} from '../lib/backend-api';
 
 type Fields = Pick<
   Student,
@@ -34,7 +36,6 @@ const labels: Record<keyof Fields, string> = {
 
 export function StudentForm({
   student,
-  availableCards = [],
   currentCard,
   onClose,
   onSaved,
@@ -52,8 +53,7 @@ export function StudentForm({
         ) as Fields)
       : initial,
   );
-  const [selectedCardId, setSelectedCardId] = useState<string>('');
-  const [syncCurrentCard, setSyncCurrentCard] = useState<boolean>(false);
+  const [issueImmediately, setIssueImmediately] = useState(false);
   const [appletAid, setAppletAid] = useState<string>(
     currentCard?.appletAid ?? DEFAULT_APPLET_AID,
   );
@@ -61,25 +61,14 @@ export function StudentForm({
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState('');
 
-  const selectedUnassignedCard = availableCards.find((c) => c.id === selectedCardId);
-  const targetCard = currentCard && syncCurrentCard ? currentCard : selectedUnassignedCard;
   const aidCheck = validateJavaCardAid(appletAid);
-
-  function handleSelectCard(nextId: string) {
-    setSelectedCardId(nextId);
-    const chosen = availableCards.find((c) => c.id === nextId);
-    if (chosen?.appletAid) {
-      setAppletAid(chosen.appletAid);
-    } else if (!chosen) {
-      setAppletAid(DEFAULT_APPLET_AID);
-    }
-  }
+  const shouldIssueCard = !student && issueImmediately;
 
   async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     if (saving) return;
 
-    if (targetCard) {
+    if (shouldIssueCard) {
       if (!aidCheck.valid) {
         setError(aidCheck.error ?? 'Applet AID không hợp lệ.');
         return;
@@ -93,86 +82,41 @@ export function StudentForm({
     setSaving(true);
     setError('');
     try {
-      const response = await fetch(
-        student ? `/api/mock/students/${student.id}` : '/api/mock/students',
-        {
-          method: student ? 'PATCH' : 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(fields),
-        },
-      );
-      const result = (await response.json()) as { data?: Student; error?: string };
-      if (!response.ok || !result.data) {
-        throw new Error(result.error ?? 'Không thể lưu dữ liệu demo.');
-      }
+      const saved = student
+        ? await updateStudentApi(student.studentCode, fields)
+        : await createStudentApi(fields);
 
-      const savedStudent = result.data;
-      if (!targetCard) {
-        onSaved(student ? 'Đã cập nhật thông tin sinh viên.' : 'Đã thêm sinh viên mới.');
+      if (!shouldIssueCard) {
+        onSaved(
+          student
+            ? `Đã cập nhật sinh viên ${saved.studentId} trên Backend.`
+            : `Đã tạo sinh viên ${saved.studentId} & ví (0 ₫) trên Backend.`,
+        );
         return;
       }
 
-      if (!currentCard || targetCard.id !== currentCard.id) {
-        const assignRes = await fetch(`/api/mock/cards/${targetCard.id}`, {
-          method: 'PATCH',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            studentId: savedStudent.id,
-            appletAid: aidCheck.normalized,
-            note: `Đã gán thẻ ${targetCard.cardNumber} cho ${savedStudent.studentCode}.`,
-          }),
-        });
-        const assignBody = (await assignRes.json()) as { error?: string };
-        if (!assignRes.ok) {
-          onSaved(
-            `Đã lưu sinh viên ${savedStudent.studentCode}, nhưng gán thẻ ${targetCard.cardNumber} thất bại: ${assignBody.error ?? 'Lỗi không xác định'}`,
-          );
-          return;
-        }
-      }
-
       try {
-        const simRes = await writeStudentProfileToSimulator({
-          cardId: targetCard.id,
+        const issued = await issueCardApi({
+          studentId: saved.studentId,
+          initialPin: pin,
           appletAid: aidCheck.normalized,
-          pin,
-          profile: {
-            studentCode: savedStudent.studentCode,
-            fullName: savedStudent.fullName,
-            email: savedStudent.email,
-            faculty: savedStudent.faculty,
-            major: savedStudent.major,
-            className: savedStudent.className,
-            academicYear: savedStudent.academicYear,
-          },
         });
-
-        await fetch(`/api/mock/cards/${targetCard.id}`, {
-          method: 'PATCH',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            activate: true,
-            appletAid: aidCheck.normalized,
-            note: `Đã lưu thông tin sinh viên (${savedStudent.studentCode}) vào thẻ Simulator (session=${simRes.sessionId}, SW=${simRes.statusWord}).`,
-          }),
-        });
-
         onSaved(
-          `Đã lưu ${savedStudent.studentCode} và ghi hồ sơ TLV vào thẻ ${targetCard.cardNumber} qua Simulator (session=${simRes.sessionId}, SW=${simRes.statusWord}).`,
+          `Đã tạo sinh viên ${saved.studentId} và phát hành thẻ ${issued.cardId.slice(0, 8).toUpperCase()} qua Backend (session=${issued.simulatorSessionId ?? '—'}).`,
         );
-      } catch (simErr) {
+      } catch (issueErr) {
         const reason =
-          simErr instanceof SimulatorApiError
-            ? `[${simErr.code}] ${simErr.message}`
-            : simErr instanceof Error
-              ? simErr.message
-              : 'Không kết nối được Simulator (:8080).';
+          issueErr instanceof BackendApiError
+            ? `[${issueErr.code}] ${issueErr.message}`
+            : issueErr instanceof Error
+              ? issueErr.message
+              : 'Lỗi không xác định khi phát hành thẻ.';
         onSaved(
-          `Đã lưu sinh viên ${savedStudent.studentCode} & gán thẻ ${targetCard.cardNumber}, nhưng ghi dữ liệu vào thẻ Simulator thất bại: ${reason}`,
+          `Đã tạo sinh viên ${saved.studentId}, nhưng phát hành thẻ qua Backend thất bại: ${reason}`,
         );
       }
     } catch (reason) {
-      setError(reason instanceof Error ? reason.message : 'Không thể lưu dữ liệu demo.');
+      setError(reason instanceof Error ? reason.message : 'Không thể lưu sinh viên.');
     } finally {
       setSaving(false);
     }
@@ -184,7 +128,7 @@ export function StudentForm({
         className="detail-panel form-panel"
         role="dialog"
         aria-modal="true"
-        aria-label={student ? 'Sửa sinh viên demo' : 'Tạo sinh viên demo'}
+        aria-label={student ? 'Sửa sinh viên' : 'Tạo sinh viên'}
         onClick={(event) => event.stopPropagation()}
       >
         <button className="close-detail" type="button" onClick={onClose} aria-label="Đóng biểu mẫu">
@@ -193,7 +137,7 @@ export function StudentForm({
         <span className="eyebrow">QUẢN LÝ SINH VIÊN</span>
         <h2>{student ? 'Sửa thông tin sinh viên' : 'Thêm sinh viên'}</h2>
         <p className="form-note">
-          Nhập thông tin hồ sơ sinh viên và tùy chọn gán thẻ đã tạo để đồng bộ dữ liệu xuống Simulator (:8080).
+          Hồ sơ sinh viên được mã hóa AES-256-GCM và lưu vào MySQL qua smart-card-BE (:3000).
         </p>
         <form onSubmit={submit} className="student-form">
           {(Object.keys(initial) as (keyof Fields)[]).map((key) => (
@@ -201,13 +145,13 @@ export function StudentForm({
               {labels[key]}
               <input
                 type={key === 'email' ? 'email' : 'text'}
-                required
+                required={key === 'studentCode' || key === 'fullName'}
                 maxLength={100}
                 value={fields[key]}
                 readOnly={!!student && key === 'studentCode'}
                 placeholder={
                   key === 'studentCode'
-                    ? 'SV20260101'
+                    ? 'SV002'
                     : key === 'email'
                       ? 'nguyenvana@university.edu.vn'
                       : undefined
@@ -219,37 +163,21 @@ export function StudentForm({
             </label>
           ))}
 
-          {currentCard ? (
+          {!student && (
             <label className="checkbox-row">
               <input
                 type="checkbox"
-                checked={syncCurrentCard}
-                onChange={(event) => setSyncCurrentCard(event.target.checked)}
+                checked={issueImmediately}
+                onChange={(event) => setIssueImmediately(event.target.checked)}
               />
-              <span>Ghi lại hồ sơ TLV vào thẻ hiện tại ({currentCard.cardNumber}) qua Simulator</span>
-            </label>
-          ) : (
-            <label>
-              Chọn thẻ đã tạo để lưu thông tin (tùy chọn)
-              <select
-                value={selectedCardId}
-                onChange={(event) => handleSelectCard(event.target.value)}
-              >
-                <option value="">Không gán thẻ ngay</option>
-                {availableCards.map((card) => (
-                  <option key={card.id} value={card.id}>
-                    {card.cardNumber} · {card.status}
-                    {card.appletAid ? ` · AID ${card.appletAid}` : ''}
-                  </option>
-                ))}
-              </select>
+              <span>Phát hành thẻ Java Card ngay qua Backend (tự động cài Applet &amp; sinh khóa ECDSA)</span>
             </label>
           )}
 
-          {targetCard && (
+          {shouldIssueCard && (
             <>
               <label>
-                Applet AID ghi xuống thẻ
+                Applet AID
                 <input
                   required
                   maxLength={32}
@@ -262,7 +190,7 @@ export function StudentForm({
                 )}
               </label>
               <label>
-                Mã PIN thẻ (4–8 ký tự, mặc định 1234)
+                Mã PIN khởi tạo thẻ (4–8 ký tự, mặc định 1234)
                 <input
                   type="password"
                   required
@@ -288,14 +216,12 @@ export function StudentForm({
             <button
               type="submit"
               className="primary-button"
-              disabled={saving || (!!targetCard && !aidCheck.valid)}
+              disabled={saving || (shouldIssueCard && !aidCheck.valid)}
             >
               {saving
                 ? 'Đang lưu…'
-                : targetCard
-                  ? student
-                    ? 'Lưu & Ghi vào thẻ'
-                    : 'Tạo SV & Ghi vào thẻ'
+                : shouldIssueCard
+                  ? 'Tạo SV & Phát hành thẻ'
                   : student
                     ? 'Lưu thay đổi'
                     : 'Tạo sinh viên'}

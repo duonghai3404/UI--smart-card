@@ -1,201 +1,126 @@
-import 'dart:convert';
-
 import 'package:flutter/material.dart';
 
+import 'backend_api_service.dart';
 import 'demo_repository.dart';
-import 'simulator_service.dart';
-import 'student_profile_tlv.dart';
 
 class DemoPaymentFlow extends StatefulWidget {
-  const DemoPaymentFlow({super.key, required this.data});
+  const DemoPaymentFlow({
+    super.key,
+    required this.data,
+    required this.api,
+  });
+
   final DemoStudentData data;
+  final BackendApiService api;
 
   @override
   State<DemoPaymentFlow> createState() => _DemoPaymentFlowState();
 }
 
 class _DemoPaymentFlowState extends State<DemoPaymentFlow> {
-  final amount = TextEditingController();
-  final description = TextEditingController(text: 'Căng tin demo');
-  final appletAidController = TextEditingController(
-    text: SimulatorService.defaultAppletAid,
-  );
-  final pinController = TextEditingController(text: '1234');
-  final _simulator = SimulatorService();
+  final pinController = TextEditingController();
+  List<BackendMenuItem> _menuItems = [];
+  BackendMenuItem? _selectedItem;
+  int _quantity = 1;
+  bool _loadingMenu = true;
+  bool _submitting = false;
   int step = 0;
   String error = '';
   String pinError = '';
-  String? _sessionId;
-  String? _provisionedAid;
-  bool _initialized = false;
-  bool _verifying = false;
-  String? _lastStatusWord;
-  StudentCardProfile? _cardTlvProfile;
-  String _tlvStatus = '';
+  PaymentConfirmationResult? _receipt;
+
+  @override
+  void initState() {
+    super.initState();
+    _loadMenu();
+  }
 
   @override
   void dispose() {
-    amount.dispose();
-    description.dispose();
-    appletAidController.dispose();
     pinController.dispose();
     super.dispose();
   }
 
-  String _buildVerifyPinApdu(String pin) {
-    final pinBytes = utf8.encode(pin);
-    final pinHex = pinBytes
-        .map((b) => b.toRadixString(16).padLeft(2, '0').toUpperCase())
-        .join();
-    final pinLenHex = pinBytes.length
-        .toRadixString(16)
-        .padLeft(2, '0')
-        .toUpperCase();
-    final lcHex = (pinBytes.length + 1)
-        .toRadixString(16)
-        .padLeft(2, '0')
-        .toUpperCase();
-    return '80200000$lcHex$pinLenHex$pinHex';
+  Future<void> _loadMenu() async {
+    try {
+      final items = await widget.api.listMenuItems();
+      if (!mounted) return;
+      setState(() {
+        _menuItems = items;
+        _selectedItem = items.isNotEmpty ? items.first : null;
+        _loadingMenu = false;
+      });
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _loadingMenu = false;
+        error = 'Không tải được thực đơn từ Backend: $e';
+      });
+    }
   }
 
-  Future<void> _verifyPinWithSimulator() async {
-    final aidError = SimulatorService.validateJavaCardAid(
-      appletAidController.text,
-    );
-    if (aidError != null) {
-      setState(() => pinError = aidError);
+  int get _totalAmount => (_selectedItem?.price ?? 0) * _quantity;
+
+  void _goToConfirm() {
+    if (_selectedItem == null) {
+      setState(() => error = 'Vui lòng chọn món ăn.');
       return;
     }
-    final normalizedAid = SimulatorService.normalizeAid(
-      appletAidController.text,
-    );
+    if (widget.data.currentCard == null) {
+      setState(() => error = 'Bạn chưa có thẻ thông minh đang hoạt động.');
+      return;
+    }
+    if (BigInt.from(_totalAmount) > BigInt.parse(widget.data.wallet.balance)) {
+      setState(() => error = 'Số dư ví không đủ để thanh toán.');
+      return;
+    }
+    setState(() {
+      error = '';
+      step = 1;
+    });
+  }
+
+  Future<void> _confirmPaymentWithBackend() async {
+    final card = widget.data.currentCard;
+    final item = _selectedItem;
+    if (card == null || item == null) return;
 
     final pin = pinController.text.trim();
-    if (pin.length < 4) {
-      setState(() => pinError = 'Nhập mã PIN tối thiểu 4 ký tự.');
+    if (pin.length < 4 || pin.length > 8) {
+      setState(() => pinError = 'Mã PIN phải dài từ 4 đến 8 ký tự.');
       return;
     }
 
     setState(() {
-      _verifying = true;
+      _submitting = true;
       pinError = '';
     });
 
     try {
-      if (_sessionId == null || _provisionedAid != normalizedAid) {
-        final res = await _simulator.provisionAndSelect(
-          cardId: widget.data.currentCard?.id,
-          appletAid: normalizedAid,
-        );
-        _sessionId = res.session.sessionId;
-        _provisionedAid = normalizedAid;
-        _initialized = false;
-      }
-      if (!_initialized) {
-        await _simulator.transmitApdu(
-          _sessionId!,
-          '801000001C010102030405060708090A0B0C0D0E0F100553563030310431323334',
-        );
-        _initialized = true;
-      }
-
-      final apduResult = await _simulator.transmitApdu(
-        _sessionId!,
-        _buildVerifyPinApdu(pin),
+      final result = await widget.api.payForMenuItem(
+        menuItemId: item.id,
+        quantity: _quantity,
+        cardId: card.id,
+        pin: pin,
       );
-
-      if (!mounted) return;
-      _lastStatusWord = apduResult.statusWord;
-
-      if (apduResult.isSuccess) {
-        setState(() {
-          _verifying = false;
-          step = 3;
-        });
-      } else if (apduResult.statusWord.startsWith('63C')) {
-        final remaining = apduResult.statusWord.substring(3);
-        setState(() {
-          _verifying = false;
-          pinError = 'Sai PIN (SW=${apduResult.statusWord}), còn $remaining lần thử.';
-        });
-      } else if (apduResult.statusWord == '6983') {
-        setState(() {
-          _verifying = false;
-          pinError = 'Thẻ đã bị khóa PIN (SW=6983).';
-        });
-      } else {
-        setState(() {
-          _verifying = false;
-          pinError = 'Thẻ trả về mã SW=${apduResult.statusWord}.';
-        });
-      }
-    } catch (e) {
       if (!mounted) return;
       setState(() {
-        _verifying = false;
-        pinError = 'Không kết nối được Simulator: $e';
-      });
-    }
-  }
-
-  Future<void> _syncTlvProfileWithSimulator() async {
-    if (_sessionId == null) return;
-    setState(() => _tlvStatus = 'Đang ghi & đọc hồ sơ TLV...');
-    try {
-      final student = widget.data.student;
-      final writeRes = await _simulator.setStudentProfile(
-        _sessionId!,
-        StudentCardProfile(
-          studentCode: student.code,
-          fullName: student.name,
-          email: student.email,
-          faculty: student.faculty,
-          major: student.major,
-          className: student.className,
-        ),
-      );
-      if (!writeRes.isSuccess) {
-        if (!mounted) return;
-        setState(() => _tlvStatus = 'SET_PROFILE lỗi SW=${writeRes.statusWord}');
-        return;
-      }
-      final readRes = await _simulator.getStudentProfile(_sessionId!);
-      if (!mounted) return;
-      setState(() {
-        _cardTlvProfile = readRes.profile;
-        _tlvStatus = readRes.apduResult.isSuccess
-            ? 'Đã ghi & tách bóc TLV thành công (SW=9000)'
-            : 'GET_PROFILE lỗi SW=${readRes.apduResult.statusWord}';
+        _receipt = result;
+        _submitting = false;
+        step = 3;
       });
     } catch (e) {
       if (!mounted) return;
-      setState(() => _tlvStatus = 'Lỗi TLV: $e');
+      setState(() {
+        _submitting = false;
+        pinError = 'Thanh toán thất bại: $e';
+      });
     }
-  }
-
-  void next() {
-    final value = BigInt.tryParse(amount.text.trim());
-    if (value == null || value <= BigInt.zero) {
-      setState(() => error = 'Nhập số tiền VND nguyên dương.');
-      return;
-    }
-    if (value > BigInt.parse(widget.data.wallet.balance)) {
-      setState(() => error = 'Số dư demo không đủ.');
-      return;
-    }
-    if (description.text.trim().isEmpty) {
-      setState(() => error = 'Nhập nội dung thanh toán demo.');
-      return;
-    }
-    setState(() {
-      step = 1;
-      error = '';
-    });
   }
 
   @override
   Widget build(BuildContext context) => Scaffold(
-    appBar: AppBar(title: const Text('Thanh toán demo')),
+    appBar: AppBar(title: const Text('Thanh toán căn tin')),
     body: SafeArea(
       child: Center(
         child: ConstrainedBox(
@@ -210,7 +135,7 @@ class _DemoPaymentFlowState extends State<DemoPaymentFlow> {
                   borderRadius: BorderRadius.circular(12),
                 ),
                 child: const Text(
-                  'MÔ PHỎNG GIAO DIỆN · Không nhập PIN, không ký bằng thẻ, không gửi Backend và không trừ tiền.',
+                  'KẾT NỐI THẬT · Đơn hàng, challenge 116B, ký ECDSA P-256 trên thẻ ảo và trừ tiền ví đều đi qua smart-card-BE.',
                   style: TextStyle(
                     color: Color(0xFF1E40AF),
                     fontWeight: FontWeight.w700,
@@ -220,10 +145,10 @@ class _DemoPaymentFlowState extends State<DemoPaymentFlow> {
               const SizedBox(height: 20),
               Text(
                 [
-                  'Yêu cầu thanh toán',
-                  'Xác nhận yêu cầu',
-                  'Bước bảo mật',
-                  'Kết quả mô phỏng',
+                  'Chọn món ăn',
+                  'Xác nhận đơn hàng',
+                  'Xác thực PIN & Ký thẻ',
+                  'Kết quả thanh toán',
                 ][step],
                 style: const TextStyle(
                   fontSize: 24,
@@ -232,43 +157,91 @@ class _DemoPaymentFlowState extends State<DemoPaymentFlow> {
               ),
               const SizedBox(height: 18),
               if (step == 0) ...[
-                Text('Số dư ví demo: ${demoMoney(widget.data.wallet.balance)}'),
+                Text('Số dư ví: ${demoMoney(widget.data.wallet.balance)}'),
                 const SizedBox(height: 14),
-                TextField(
-                  controller: amount,
-                  keyboardType: TextInputType.number,
-                  decoration: const InputDecoration(
-                    labelText: 'Số tiền VND',
-                    border: OutlineInputBorder(),
+                if (_loadingMenu)
+                  const Center(child: CircularProgressIndicator())
+                else if (_menuItems.isEmpty)
+                  const Text('Chưa có món ăn nào trên hệ thống.')
+                else ...[
+                  DropdownButtonFormField<int>(
+                    initialValue: _selectedItem?.id,
+                    decoration: const InputDecoration(
+                      labelText: 'Món ăn căn tin',
+                      border: OutlineInputBorder(),
+                    ),
+                    items: _menuItems
+                        .map(
+                          (item) => DropdownMenuItem<int>(
+                            value: item.id,
+                            child: Text(
+                              '${item.name} · ${demoMoney('${item.price}')}',
+                            ),
+                          ),
+                        )
+                        .toList(),
+                    onChanged: (id) {
+                      setState(() {
+                        _selectedItem = _menuItems.firstWhere((e) => e.id == id);
+                      });
+                    },
                   ),
-                ),
-                const SizedBox(height: 12),
-                TextField(
-                  controller: description,
-                  maxLength: 80,
-                  decoration: const InputDecoration(
-                    labelText: 'Nội dung',
-                    border: OutlineInputBorder(),
+                  const SizedBox(height: 12),
+                  Row(
+                    children: [
+                      const Text('Số lượng:'),
+                      const SizedBox(width: 12),
+                      IconButton(
+                        onPressed: _quantity > 1
+                            ? () => setState(() => _quantity -= 1)
+                            : null,
+                        icon: const Icon(Icons.remove_circle_outline),
+                      ),
+                      Text(
+                        '$_quantity',
+                        style: const TextStyle(
+                          fontSize: 16,
+                          fontWeight: FontWeight.bold,
+                        ),
+                      ),
+                      IconButton(
+                        onPressed: () => setState(() => _quantity += 1),
+                        icon: const Icon(Icons.add_circle_outline),
+                      ),
+                      const Spacer(),
+                      Text(
+                        'Tổng: ${demoMoney('$_totalAmount')}',
+                        style: const TextStyle(
+                          fontSize: 16,
+                          fontWeight: FontWeight.bold,
+                        ),
+                      ),
+                    ],
                   ),
-                ),
+                ],
                 if (error.isNotEmpty)
-                  Text(error, style: const TextStyle(color: Color(0xFFDC2626))),
-                const SizedBox(height: 12),
-                FilledButton(onPressed: next, child: const Text('Tiếp tục')),
-              ] else if (step == 1) ...[
-                Text('Số tiền: ${demoMoney(amount.text.trim())}'),
-                Text('Nội dung: ${description.text.trim()}'),
-                Text(
-                  'Thẻ: ${widget.data.currentCard?.number ?? 'Chưa có'} · ${widget.data.currentCard?.status ?? 'Không khả dụng'}',
-                ),
-                const SizedBox(height: 18),
-                const Text(
-                  'Xác nhận này chỉ chuyển sang màn hình minh họa bảo mật. Không tạo giao dịch.',
-                ),
+                  Padding(
+                    padding: const EdgeInsets.only(top: 10),
+                    child: Text(
+                      error,
+                      style: const TextStyle(color: Color(0xFFDC2626)),
+                    ),
+                  ),
                 const SizedBox(height: 16),
                 FilledButton(
+                  onPressed: _loadingMenu ? null : _goToConfirm,
+                  child: const Text('Tiếp tục'),
+                ),
+              ] else if (step == 1) ...[
+                Text('Món: ${_selectedItem?.name ?? ''} × $_quantity'),
+                Text('Tổng tiền: ${demoMoney('$_totalAmount')}'),
+                Text(
+                  'Thẻ: ${widget.data.currentCard?.number ?? 'Chưa có'} · ${widget.data.currentCard?.status ?? ''}',
+                ),
+                const SizedBox(height: 18),
+                FilledButton(
                   onPressed: () => setState(() => step = 2),
-                  child: const Text('Xem bước bảo mật demo'),
+                  child: const Text('Nhập mã PIN để ký thanh toán'),
                 ),
               ] else if (step == 2) ...[
                 const Icon(
@@ -278,22 +251,13 @@ class _DemoPaymentFlowState extends State<DemoPaymentFlow> {
                 ),
                 const SizedBox(height: 12),
                 const Text(
-                  'Nhập Applet AID (chuẩn Java Card 5–16 bytes HEX) và mã PIN thẻ ảo (PIN mặc định: 1234) để gửi tới smart-card-simulator.',
+                  'Nhập mã PIN thẻ (4–8 ký tự). smart-card-BE sẽ xác thực PIN, gửi challenge 116B cho thẻ ký ECDSA P-256 và trừ tiền ví.',
                 ),
                 const SizedBox(height: 14),
                 TextField(
-                  controller: appletAidController,
-                  enabled: !_verifying,
-                  maxLength: 32,
-                  decoration: const InputDecoration(
-                    labelText: 'Applet AID (HEX, ví dụ A00000000101)',
-                    border: OutlineInputBorder(),
-                  ),
-                ),
-                const SizedBox(height: 10),
-                TextField(
                   controller: pinController,
                   obscureText: true,
+                  enabled: !_submitting,
                   keyboardType: TextInputType.number,
                   maxLength: 8,
                   decoration: const InputDecoration(
@@ -310,63 +274,37 @@ class _DemoPaymentFlowState extends State<DemoPaymentFlow> {
                     ),
                   ),
                 FilledButton(
-                  onPressed: _verifying ? null : _verifyPinWithSimulator,
+                  onPressed: _submitting ? null : _confirmPaymentWithBackend,
                   child: Text(
-                    _verifying
-                        ? 'Đang xác thực qua Simulator...'
-                        : 'Xác thực PIN qua Simulator',
+                    _submitting
+                        ? 'Đang ký thẻ & thanh toán...'
+                        : 'Xác nhận thanh toán',
                   ),
-                ),
-                const SizedBox(height: 8),
-                TextButton(
-                  onPressed: _verifying ? null : () => setState(() => step = 3),
-                  child: const Text('Bỏ qua (xem kết quả mô phỏng)'),
                 ),
               ] else ...[
-                Icon(
-                  _lastStatusWord == '9000'
-                      ? Icons.check_circle_outline
-                      : Icons.info_outline,
+                const Icon(
+                  Icons.check_circle_outline,
                   size: 52,
-                  color: _lastStatusWord == '9000'
-                      ? const Color(0xFF16A34A)
-                      : const Color(0xFFD97706),
+                  color: Color(0xFF16A34A),
                 ),
                 const SizedBox(height: 12),
-                Text(
-                  _lastStatusWord == '9000'
-                      ? 'Xác thực PIN thẻ ảo thành công (SW=9000)!'
-                      : 'Chưa thanh toán: không có xác thực thẻ hoặc ghi sổ.',
-                  style: const TextStyle(fontSize: 18, fontWeight: FontWeight.bold),
+                const Text(
+                  'Thanh toán thành công!',
+                  style: TextStyle(fontSize: 18, fontWeight: FontWeight.bold),
                 ),
                 const SizedBox(height: 8),
-                Text(
-                  'Yêu cầu minh họa: ${demoMoney(amount.text.trim())} · ${description.text.trim()}',
-                ),
-                if (_sessionId != null)
-                  Text('Simulator Session: $_sessionId · SW=$_lastStatusWord'),
-                const Text('Số dư ví demo chưa trừ vì chưa nối Backend NestJS.'),
-                if (_lastStatusWord == '9000' && _sessionId != null) ...[
-                  const SizedBox(height: 12),
-                  OutlinedButton(
-                    onPressed: _syncTlvProfileWithSimulator,
-                    child: const Text('Ghi & Đọc Profile TLV từ thẻ'),
+                if (_receipt != null) ...[
+                  Text('Mã đơn: ${_receipt!.orderCode}'),
+                  Text('Mã giao dịch: ${_receipt!.txCode}'),
+                  Text('Số tiền: ${demoMoney('${_receipt!.amount}')}'),
+                  Text('Số dư sau GD: ${demoMoney('${_receipt!.balanceAfter}')}'),
+                  Text(
+                    'Counter thẻ: ${_receipt!.cardCounter} · ${_receipt!.verifyStatus}',
                   ),
-                  if (_tlvStatus.isNotEmpty)
-                    Padding(
-                      padding: const EdgeInsets.only(top: 6),
-                      child: Text(_tlvStatus),
-                    ),
-                  if (_cardTlvProfile != null)
-                    Text(
-                      'TLV đã giải mã: ${_cardTlvProfile!.studentCode ?? ''} · '
-                      '${_cardTlvProfile!.fullName ?? ''} · '
-                      '${_cardTlvProfile!.major ?? ''}',
-                    ),
                 ],
                 const SizedBox(height: 18),
                 FilledButton(
-                  onPressed: () => Navigator.of(context).pop(),
+                  onPressed: () => Navigator.of(context).pop(true),
                   child: const Text('Về ví'),
                 ),
               ],

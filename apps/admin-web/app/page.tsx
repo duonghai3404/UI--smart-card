@@ -1,7 +1,19 @@
 'use client';
 
-import { useEffect, useMemo, useState, type ReactNode } from 'react';
-import { loadDemoData } from '../lib/mock-client';
+import { useEffect, useMemo, useState, type FormEvent, type ReactNode } from 'react';
+import {
+  BACKEND_BASE_URL,
+  BackendApiError,
+  DEFAULT_APPLET_AID,
+  checkBackendAndSimulatorHealth,
+  clearAuthSession,
+  getAuthToken,
+  getAuthUser,
+  loadAdminDashboardData,
+  loginAdmin,
+  topUpWalletApi,
+  type AuthUser,
+} from '../lib/backend-api';
 import { queryRows } from '../lib/mock-query';
 import type { AuditEvent, DemoData } from '../lib/mock-types';
 import { StudentForm } from './student-form';
@@ -9,10 +21,6 @@ import { StudentDetailContent } from './student-detail';
 import { CardForm } from './card-form';
 import { CardDetailContent } from './card-detail';
 import { SimulatorPanel } from './simulator-panel';
-import {
-  DEFAULT_APPLET_AID,
-  checkSimulatorHealth,
-} from '../lib/simulator-api';
 
 type Section =
   | 'overview'
@@ -176,11 +184,13 @@ function InfoPage({
   data,
   health,
   simHealth,
+  onUpdated,
 }: {
   section: 'simulator' | 'settings';
   data: DemoData;
   health: Health;
   simHealth: Health;
+  onUpdated: () => void;
 }) {
   const [provFilter, setProvFilter] = useState('ALL');
   if (section === 'simulator') {
@@ -189,7 +199,7 @@ function InfoPage({
     );
     return (
       <div className="info-grid">
-        <SimulatorPanel />
+        <SimulatorPanel cards={data.cards} onUpdated={onUpdated} />
         <section className="panel">
           <div className="panel-head">
             <div>
@@ -289,8 +299,8 @@ function InfoPage({
           <dd className="mono">ECDSA · secp256r1 (P-256)</dd>
           <dt>Chuẩn hồ sơ thẻ</dt>
           <dd className="mono">TLV Schema v1 (Tags 0x01–0x07)</dd>
-          <dt>Lưu trữ cục bộ</dt>
-          <dd className="mono">.cache/mock-data-state.json</dd>
+          <dt>Backend API</dt>
+          <dd className="mono">{BACKEND_BASE_URL}</dd>
         </dl>
       </section>
     </div>
@@ -362,48 +372,17 @@ function Detail({
     );
   } else if (section === 'wallets' && wallet) {
     eyebrow = 'CHI TIẾT VÍ SINH VIÊN';
-    title = `Ví ${owner?.studentCode ?? ''}`;
+    title = `Ví ${owner?.studentCode ?? wallet.studentId}`;
     const ledgerAccount = data.ledgerAccounts.find((item) => item.walletId === wallet.id);
     const walletTxs = data.transactions.filter((item) => item.walletId === wallet.id);
     content = (
-      <>
-        <dl className="detail-grid">
-          <dt>Sinh viên</dt>
-          <dd>
-            {owner?.fullName} · {owner?.studentCode}
-          </dd>
-          <dt>Tiền tệ</dt>
-          <dd>{wallet.currency}</dd>
-          <dt>Số dư hiện tại</dt>
-          <dd>{money(wallet.balance)}</dd>
-          <dt>Trạng thái</dt>
-          <dd>
-            <Badge value={wallet.status} />
-          </dd>
-          <dt>Tài khoản sổ cái</dt>
-          <dd className="mono">{ledgerAccount?.accountCode ?? '—'}</dd>
-          <dt>Mã ví</dt>
-          <dd className="mono">{wallet.id}</dd>
-        </dl>
-        <h3>Giao dịch gần đây ({walletTxs.length})</h3>
-        {walletTxs.length === 0 ? (
-          <p className="muted">Chưa có giao dịch trên ví này.</p>
-        ) : (
-          walletTxs.slice(0, 8).map((item) => (
-            <div className="detail-row" key={item.id}>
-              <span>
-                {label(item.type)} · {item.description}
-                <br />
-                <small>{date(item.createdAt)}</small>
-              </span>
-              <span>
-                {item.direction === 'CREDIT' ? '+' : '−'}
-                {money(item.amount)}
-              </span>
-            </div>
-          ))
-        )}
-      </>
+      <WalletDetailContent
+        wallet={wallet}
+        owner={owner}
+        ledgerAccountCode={ledgerAccount?.accountCode}
+        walletTxs={walletTxs}
+        onTopUpDone={onCardUpdated}
+      />
     );
   } else if (section === 'transactions' && tx) {
     eyebrow = 'CHI TIẾT GIAO DỊCH';
@@ -524,7 +503,203 @@ function Detail({
   );
 }
 
+function WalletDetailContent({
+  wallet,
+  owner,
+  ledgerAccountCode,
+  walletTxs,
+  onTopUpDone,
+}: {
+  wallet: DemoData['wallets'][number];
+  owner?: DemoData['students'][number];
+  ledgerAccountCode?: string;
+  walletTxs: DemoData['transactions'];
+  onTopUpDone: (notice: string) => void;
+}) {
+  const [amountInput, setAmountInput] = useState('50000');
+  const [busy, setBusy] = useState(false);
+  const [err, setErr] = useState('');
+
+  async function handleTopUp(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    const amount = Number(amountInput);
+    if (!Number.isFinite(amount) || amount <= 0) {
+      setErr('Số tiền nạp phải là số nguyên dương.');
+      return;
+    }
+    setBusy(true);
+    setErr('');
+    try {
+      const res = await topUpWalletApi(wallet.studentId, Math.floor(amount));
+      onTopUpDone(
+        `Đã nạp ${money(String(res.amount))} vào ví ${res.studentId}. Số dư mới: ${money(String(res.balanceAfter))}.`,
+      );
+    } catch (e) {
+      setErr(
+        e instanceof BackendApiError
+          ? `[${e.code}] ${e.message}`
+          : e instanceof Error
+            ? e.message
+            : 'Nạp tiền thất bại.',
+      );
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <>
+      <dl className="detail-grid">
+        <dt>Sinh viên</dt>
+        <dd>
+          {owner?.fullName} · {owner?.studentCode ?? wallet.studentId}
+        </dd>
+        <dt>Tiền tệ</dt>
+        <dd>{wallet.currency}</dd>
+        <dt>Số dư hiện tại</dt>
+        <dd>{money(wallet.balance)}</dd>
+        <dt>Trạng thái</dt>
+        <dd>
+          <Badge value={wallet.status} />
+        </dd>
+        <dt>Tài khoản sổ cái</dt>
+        <dd className="mono">{ledgerAccountCode ?? '—'}</dd>
+        <dt>Mã ví</dt>
+        <dd className="mono">{wallet.id}</dd>
+      </dl>
+
+      <form onSubmit={handleTopUp} className="student-form" style={{ marginTop: 14 }}>
+        <label>
+          Nạp tiền vào ví (VND)
+          <input
+            type="number"
+            min={1000}
+            step={1000}
+            required
+            value={amountInput}
+            onChange={(e) => setAmountInput(e.target.value)}
+          />
+        </label>
+        {err && <p className="form-error" role="alert">{err}</p>}
+        <div className="form-actions">
+          <button type="submit" className="primary-button" disabled={busy}>
+            {busy ? 'Đang nạp…' : 'Nạp ví qua Backend'}
+          </button>
+        </div>
+      </form>
+
+      <h3 style={{ marginTop: 18 }}>Giao dịch gần đây ({walletTxs.length})</h3>
+      {walletTxs.length === 0 ? (
+        <p className="muted">Chưa có giao dịch trên ví này.</p>
+      ) : (
+        walletTxs.slice(0, 8).map((item) => (
+          <div className="detail-row" key={item.id}>
+            <span>
+              {label(item.type)} · {item.description}
+              <br />
+              <small>{date(item.createdAt)}</small>
+            </span>
+            <span>
+              {item.direction === 'CREDIT' ? '+' : '−'}
+              {money(item.amount)}
+            </span>
+          </div>
+        ))
+      )}
+    </>
+  );
+}
+
+function AdminLoginScreen({
+  onLoggedIn,
+}: {
+  onLoggedIn: (user: AuthUser) => void;
+}) {
+  const [username, setUsername] = useState('admin');
+  const [password, setPassword] = useState('123456');
+  const [submitting, setSubmitting] = useState(false);
+  const [error, setError] = useState('');
+
+  async function handleSubmit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (submitting) return;
+    setSubmitting(true);
+    setError('');
+    try {
+      const { user } = await loginAdmin(username, password);
+      onLoggedIn(user);
+    } catch (err) {
+      setError(
+        err instanceof BackendApiError
+          ? `[${err.code}] ${err.message}`
+          : err instanceof Error
+            ? err.message
+            : 'Đăng nhập thất bại.',
+      );
+    } finally {
+      setSubmitting(false);
+    }
+  }
+
+  return (
+    <div
+      style={{
+        minHeight: '100vh',
+        display: 'grid',
+        placeItems: 'center',
+        padding: 24,
+        background: '#f8fafc',
+      }}
+    >
+      <section className="panel" style={{ width: '100%', maxWidth: 420 }}>
+        <div className="brand" style={{ marginBottom: 18 }}>
+          <div className="brand-mark">S</div>
+          <div>
+            <strong>Smart Student Card</strong>
+            <span>ADMIN CONSOLE · JWT LOGIN</span>
+          </div>
+        </div>
+        <p className="form-note" style={{ marginBottom: 16 }}>
+          Đăng nhập vào <code>{BACKEND_BASE_URL}</code> (mặc định: <code>admin</code> /{' '}
+          <code>123456</code>).
+        </p>
+        <form onSubmit={handleSubmit} className="student-form">
+          <label>
+            Tên đăng nhập
+            <input
+              required
+              autoComplete="username"
+              value={username}
+              onChange={(e) => setUsername(e.target.value)}
+            />
+          </label>
+          <label>
+            Mật khẩu
+            <input
+              type="password"
+              required
+              autoComplete="current-password"
+              value={password}
+              onChange={(e) => setPassword(e.target.value)}
+            />
+          </label>
+          {error && (
+            <p className="form-error" role="alert">
+              {error}
+            </p>
+          )}
+          <button type="submit" className="primary-button" disabled={submitting}>
+            {submitting ? 'Đang đăng nhập…' : 'Đăng nhập'}
+          </button>
+        </form>
+      </section>
+    </div>
+  );
+}
+
 export default function AdminPreview() {
+  const [authUser, setAuthUser] = useState<AuthUser | null>(null);
+  const [authReady, setAuthReady] = useState(false);
   const [section, setSection] = useState<Section>('overview');
   const [health, setHealth] = useState<Health>('checking');
   const [simHealth, setSimHealth] = useState<Health>('checking');
@@ -540,27 +715,48 @@ export default function AdminPreview() {
   const [dateTo, setDateTo] = useState('');
   const [page, setPage] = useState(1);
   const [detail, setDetail] = useState('');
-  const [actorId, setActorId] = useState('');
   const [formStudent, setFormStudent] = useState<string | null>(null);
   const [showCardForm, setShowCardForm] = useState(false);
   const [notice, setNotice] = useState('');
 
   useEffect(() => {
+    const token = getAuthToken();
+    const saved = getAuthUser();
+    if (token && saved) {
+      setAuthUser(saved);
+    }
+    setAuthReady(true);
+  }, []);
+
+  useEffect(() => {
+    if (!authReady || !authUser) {
+      setLoading(false);
+      return;
+    }
     const controller = new AbortController();
-    loadDemoData(controller.signal)
+    setLoading(true);
+    setError('');
+    loadAdminDashboardData(controller.signal)
       .then(setData)
-      .catch((reason: Error) => {
-        if (!controller.signal.aborted) setError(reason.message);
+      .catch((reason: unknown) => {
+        if (controller.signal.aborted) return;
+        if (reason instanceof BackendApiError && reason.status === 401) {
+          setAuthUser(null);
+          return;
+        }
+        setError(reason instanceof Error ? reason.message : 'Không tải được dữ liệu từ Backend.');
       })
       .finally(() => {
         if (!controller.signal.aborted) setLoading(false);
       });
-    fetch('/api/health', { cache: 'no-store' })
-      .then((response) => setHealth(response.ok ? 'online' : 'offline'))
-      .catch(() => setHealth('offline'));
-    void checkSimulatorHealth().then((ok) => setSimHealth(ok ? 'online' : 'offline'));
+    void checkBackendAndSimulatorHealth().then(({ backendOnline, simulatorOnline }) => {
+      if (!controller.signal.aborted) {
+        setHealth(backendOnline ? 'online' : 'offline');
+        setSimHealth(simulatorOnline ? 'online' : 'offline');
+      }
+    });
     return () => controller.abort();
-  }, [refresh]);
+  }, [authReady, authUser, refresh]);
 
   const changeSection = (next: Section) => {
     setSection(next);
@@ -574,22 +770,17 @@ export default function AdminPreview() {
     setDetail('');
   };
 
-  async function createCardForStudent(studentId: string) {
-    if (!window.confirm('Tạo thẻ mới cho sinh viên này?')) return;
-    try {
-      const response = await fetch('/api/mock/cards', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ studentId }),
-      });
-      const body = (await response.json()) as { data?: { cardNumber: string }; error?: string };
-      if (!response.ok) throw new Error(body.error ?? 'Không tạo được thẻ.');
-      setNotice(`Đã tạo thẻ ${body.data?.cardNumber ?? ''} ở trạng thái chờ cấp.`);
-      setDetail('');
-      setRefresh((value) => value + 1);
-    } catch (reason) {
-      setNotice(reason instanceof Error ? reason.message : 'Không tạo được thẻ.');
-    }
+  function createCardForStudent(_studentId: string) {
+    setDetail('');
+    setShowCardForm(true);
+  }
+
+  function handleLogout() {
+    clearAuthSession();
+    setAuthUser(null);
+    setData(null);
+    setDetail('');
+    setNotice('');
   }
 
   const title = nav.find((item) => item.id === section)?.label ?? 'Tổng quan';
@@ -606,6 +797,21 @@ export default function AdminPreview() {
   const currentCardByStudent = new Map(
     currentCards.filter((item) => item.studentId).map((item) => [item.studentId as string, item]),
   );
+
+  if (!authReady) {
+    return null;
+  }
+
+  if (!authUser) {
+    return (
+      <AdminLoginScreen
+        onLoggedIn={(user) => {
+          setAuthUser(user);
+          setRefresh((v) => v + 1);
+        }}
+      />
+    );
+  }
 
   let rows: ReactNode[][] = [];
   let headings: string[] = [];
@@ -778,8 +984,11 @@ export default function AdminPreview() {
     return label(item);
   };
 
-  const adminUsers = data?.users.filter((item) => item.role === 'ADMIN' || item.role === 'CARD_OPERATOR') ?? [];
-  const selectedActor = adminUsers.find((item) => item.id === actorId) ?? adminUsers[0];
+  const selectedActor = {
+    id: String(authUser.id),
+    fullName: authUser.username,
+    role: authUser.role,
+  };
   const activeCards = currentCards.filter((item) => item.status === 'ACTIVE').length;
   const pendingCards = currentCards.filter((item) => item.status === 'PENDING').length;
   const blockedCards = data?.cards.filter((item) => item.status === 'BLOCKED').length ?? 0;
@@ -847,22 +1056,14 @@ export default function AdminPreview() {
             Quản trị <span>/</span> <strong>{title}</strong>
           </div>
           <div className="top-right">
-            {adminUsers.length > 0 && (
-              <select
-                className="actor-select"
-                aria-label="Chọn tài khoản quản trị"
-                value={selectedActor?.id ?? ''}
-                onChange={(event) => setActorId(event.target.value)}
-              >
-                {adminUsers.map((actor) => (
-                  <option key={actor.id} value={actor.id}>
-                    {actor.role} · {actor.fullName}
-                  </option>
-                ))}
-              </select>
-            )}
+            <span className="quiet-pill">
+              {selectedActor.role} · {selectedActor.fullName}
+            </span>
+            <button type="button" className="refresh" onClick={handleLogout}>
+              Đăng xuất
+            </button>
             <div className="avatar" aria-label="Quản trị viên">
-              {(selectedActor?.fullName?.[0] ?? 'A').toUpperCase()}
+              {(selectedActor.fullName[0] ?? 'A').toUpperCase()}
             </div>
           </div>
         </header>
@@ -1026,7 +1227,13 @@ export default function AdminPreview() {
               </div>
             </>
           ) : data && (section === 'simulator' || section === 'settings') ? (
-            <InfoPage section={section} data={data} health={health} simHealth={simHealth} />
+            <InfoPage
+              section={section}
+              data={data}
+              health={health}
+              simHealth={simHealth}
+              onUpdated={() => setRefresh((value) => value + 1)}
+            />
           ) : data ? (
             <section className="panel table-panel">
               <div className="panel-head">
