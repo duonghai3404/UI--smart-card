@@ -110,7 +110,10 @@ class BackendApiService {
   bool get isSignedIn => _accessToken != null && _currentUser != null;
 
   static String _resolveDefaultBaseUrl() {
-    const defined = String.fromEnvironment('BACKEND_URL');
+    const defined = String.fromEnvironment(
+      'BACKEND_URL',
+      defaultValue: 'https://smartcardbe.onrender.com',
+    );
     if (defined.isNotEmpty) return defined;
     if (!kIsWeb && defaultTargetPlatform == TargetPlatform.android) {
       return 'http://10.0.2.2:3000';
