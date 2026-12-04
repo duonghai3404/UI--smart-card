@@ -1,7 +1,8 @@
 import 'package:flutter/material.dart';
 
-import 'demo_repository.dart';
+import 'backend_api_service.dart';
 import 'demo_payment_flow.dart';
+import 'demo_repository.dart';
 
 void main() => runApp(const StudentApp());
 
@@ -10,8 +11,8 @@ const blue = Color(0xFF2563EB);
 const pageBackground = Color(0xFFF8FAFC);
 
 class StudentApp extends StatelessWidget {
-  const StudentApp({super.key, this.repository = const DemoRepository()});
-  final DemoRepository repository;
+  const StudentApp({super.key, this.api});
+  final BackendApiService? api;
 
   @override
   Widget build(BuildContext context) => MaterialApp(
@@ -22,13 +23,13 @@ class StudentApp extends StatelessWidget {
       scaffoldBackgroundColor: pageBackground,
       useMaterial3: true,
     ),
-    home: StudentShell(repository: repository),
+    home: StudentShell(api: api ?? BackendApiService()),
   );
 }
 
 class StudentShell extends StatefulWidget {
-  const StudentShell({super.key, required this.repository});
-  final DemoRepository repository;
+  const StudentShell({super.key, required this.api});
+  final BackendApiService api;
 
   @override
   State<StudentShell> createState() => _StudentShellState();
@@ -36,42 +37,193 @@ class StudentShell extends StatefulWidget {
 
 class _StudentShellState extends State<StudentShell> {
   int selected = 0;
-  late Future<DemoStudentData?> demoFuture = widget.repository.load();
-  bool signedIn = true;
-  void refresh() {
-    final next = widget.repository.load();
+  Future<DemoStudentData>? _dataFuture;
+  Map<String, dynamic>? _unlockedProfile;
+
+  void _refresh() {
+    if (!widget.api.isSignedIn) return;
+    final next = widget.api.loadStudentDashboard(
+      unlockedProfile: _unlockedProfile,
+    );
     setState(() {
-      demoFuture = next;
+      _dataFuture = next;
     });
   }
 
-  void openPayment(DemoStudentData? data) {
+  Future<void> _openPayment(DemoStudentData? data) async {
     if (data == null) return;
-    Navigator.of(context).push(
-      MaterialPageRoute<void>(builder: (_) => DemoPaymentFlow(data: data)),
+    final paid = await Navigator.of(context).push<bool>(
+      MaterialPageRoute<bool>(
+        builder: (_) => DemoPaymentFlow(data: data, api: widget.api),
+      ),
     );
+    if (paid == true) {
+      _refresh();
+    }
+  }
+
+  Future<void> _unlockProfileWithPin(DemoStudentData data) async {
+    final card = data.currentCard;
+    if (card == null) return;
+    final pinCtrl = TextEditingController();
+    final pin = await showDialog<String>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('Xác thực PIN thẻ'),
+        content: TextField(
+          controller: pinCtrl,
+          obscureText: true,
+          keyboardType: TextInputType.number,
+          maxLength: 8,
+          decoration: const InputDecoration(
+            labelText: 'Mã PIN (4–8 ký tự)',
+            border: OutlineInputBorder(),
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(ctx).pop(),
+            child: const Text('Hủy'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.of(ctx).pop(pinCtrl.text.trim()),
+            child: const Text('Xác thực'),
+          ),
+        ],
+      ),
+    );
+    pinCtrl.dispose();
+    if (pin == null || pin.length < 4 || !mounted) return;
+
+    try {
+      await widget.api.verifyCardPin(card.id, pin);
+      final profile = await widget.api.getStudentProfile(
+        data.student.id,
+        cardId: card.id,
+      );
+      if (!mounted) return;
+      _unlockedProfile = profile;
+      _refresh();
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('Đã giải mã hồ sơ sinh viên từ Backend.')),
+      );
+    } catch (e) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('Lỗi xác thực PIN: $e')),
+      );
+    }
+  }
+
+  Future<void> _changePinDialog(DemoStudentData data) async {
+    final card = data.currentCard;
+    if (card == null) return;
+    final oldCtrl = TextEditingController();
+    final newCtrl = TextEditingController();
+    final pins = await showDialog<(String, String)>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('Đổi mã PIN thẻ'),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            TextField(
+              controller: oldCtrl,
+              obscureText: true,
+              keyboardType: TextInputType.number,
+              maxLength: 8,
+              decoration: const InputDecoration(
+                labelText: 'Mã PIN hiện tại',
+                border: OutlineInputBorder(),
+              ),
+            ),
+            const SizedBox(height: 10),
+            TextField(
+              controller: newCtrl,
+              obscureText: true,
+              keyboardType: TextInputType.number,
+              maxLength: 8,
+              decoration: const InputDecoration(
+                labelText: 'Mã PIN mới (4–8 ký tự)',
+                border: OutlineInputBorder(),
+              ),
+            ),
+          ],
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(ctx).pop(),
+            child: const Text('Hủy'),
+          ),
+          FilledButton(
+            onPressed: () =>
+                Navigator.of(ctx).pop((oldCtrl.text.trim(), newCtrl.text.trim())),
+            child: const Text('Đổi PIN'),
+          ),
+        ],
+      ),
+    );
+    oldCtrl.dispose();
+    newCtrl.dispose();
+    if (pins == null || !mounted) return;
+
+    try {
+      await widget.api.changeCardPin(card.id, pins.$1, pins.$2);
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('Đổi mã PIN thẻ thành công!')),
+      );
+    } catch (e) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('Đổi PIN thất bại: $e')),
+      );
+    }
+  }
+
+  Future<void> _scanCard(DemoStudentData data) async {
+    final card = data.currentCard;
+    if (card == null) return;
+    try {
+      final res = await widget.api.scanCard(card.id);
+      if (!mounted) return;
+      final status = res['cardStatus'] as Map<String, dynamic>?;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(
+            'Quét thẻ OK · PIN validated: ${status?['pinValidated'] == true ? 'Có' : 'Chưa'} · còn ${status?['attemptsRemaining'] ?? 0} lần thử',
+          ),
+        ),
+      );
+    } catch (e) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('Quét thẻ thất bại: $e')),
+      );
+    }
   }
 
   @override
   Widget build(BuildContext context) {
     const titles = ['Trang chủ', 'Thẻ của tôi', 'Ví của tôi', 'Hồ sơ'];
-    if (!signedIn && mockModeEnabled) {
-      return DemoLoginView(
-        onLogin: () {
-          setState(() => signedIn = true);
-          refresh();
+    if (!widget.api.isSignedIn) {
+      return StudentLoginView(
+        api: widget.api,
+        onLoggedIn: () {
+          _unlockedProfile = null;
+          _refresh();
         },
       );
     }
-    return FutureBuilder<DemoStudentData?>(
-      future: demoFuture,
+    return FutureBuilder<DemoStudentData>(
+      future: _dataFuture,
       builder: (context, snapshot) => Scaffold(
         appBar: AppBar(
           backgroundColor: pageBackground,
           actions: [
             IconButton(
-              onPressed: refresh,
-              tooltip: 'Tải lại dữ liệu demo',
+              onPressed: _refresh,
+              tooltip: 'Tải lại dữ liệu từ Backend',
               icon: const Icon(Icons.refresh),
             ),
           ],
@@ -121,12 +273,12 @@ class _StudentShellState extends State<StudentShell> {
                   const SizedBox(height: 6),
                   Text(
                     snapshot.hasError
-                        ? 'Không đọc được dữ liệu demo: ${snapshot.error}'
+                        ? 'Lỗi kết nối Backend: ${snapshot.error}'
                         : snapshot.connectionState != ConnectionState.done
-                        ? 'Đang tải dữ liệu…'
+                        ? 'Đang tải dữ liệu từ smart-card-BE…'
                         : snapshot.hasData
-                        ? 'Dữ liệu demo của ${snapshot.data!.student.code}'
-                        : 'Dữ liệu chỉ xuất hiện sau khi đăng nhập và kết nối API.',
+                        ? 'Tài khoản ${snapshot.data!.student.code} · ${widget.api.baseUrl}'
+                        : 'Chưa có dữ liệu.',
                     style: const TextStyle(
                       color: Color(0xFF75849A),
                       fontSize: 13,
@@ -137,16 +289,34 @@ class _StudentShellState extends State<StudentShell> {
                     0 => HomeView(
                       data: snapshot.data,
                       onNavigate: (index) => setState(() => selected = index),
-                      onPayment: () => openPayment(snapshot.data),
+                      onPayment: () => _openPayment(snapshot.data),
                     ),
-                    1 => CardView(data: snapshot.data),
+                    1 => CardView(
+                      data: snapshot.data,
+                      onScan: snapshot.data == null
+                          ? null
+                          : () => _scanCard(snapshot.data!),
+                      onChangePin: snapshot.data == null
+                          ? null
+                          : () => _changePinDialog(snapshot.data!),
+                    ),
                     2 => WalletView(
                       data: snapshot.data,
-                      onPayment: () => openPayment(snapshot.data),
+                      onPayment: () => _openPayment(snapshot.data),
                     ),
                     _ => ProfileView(
                       data: snapshot.data,
-                      onLogout: () => setState(() => signedIn = false),
+                      onUnlockProfile: snapshot.data == null
+                          ? null
+                          : () => _unlockProfileWithPin(snapshot.data!),
+                      onLogout: () {
+                        widget.api.logout();
+                        setState(() {
+                          _dataFuture = null;
+                          _unlockedProfile = null;
+                          selected = 0;
+                        });
+                      },
                     ),
                   },
                 ],
@@ -185,9 +355,51 @@ class _StudentShellState extends State<StudentShell> {
   }
 }
 
-class DemoLoginView extends StatelessWidget {
-  const DemoLoginView({super.key, required this.onLogin});
-  final VoidCallback onLogin;
+class StudentLoginView extends StatefulWidget {
+  const StudentLoginView({
+    super.key,
+    required this.api,
+    required this.onLoggedIn,
+  });
+
+  final BackendApiService api;
+  final VoidCallback onLoggedIn;
+
+  @override
+  State<StudentLoginView> createState() => _StudentLoginViewState();
+}
+
+class _StudentLoginViewState extends State<StudentLoginView> {
+  final _userCtrl = TextEditingController(text: 'sv001');
+  final _passCtrl = TextEditingController(text: '123456');
+  bool _submitting = false;
+  String _error = '';
+
+  @override
+  void dispose() {
+    _userCtrl.dispose();
+    _passCtrl.dispose();
+    super.dispose();
+  }
+
+  Future<void> _submit() async {
+    if (_submitting) return;
+    setState(() {
+      _submitting = true;
+      _error = '';
+    });
+    try {
+      await widget.api.login(_userCtrl.text, _passCtrl.text);
+      if (!mounted) return;
+      widget.onLoggedIn();
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _submitting = false;
+        _error = 'Đăng nhập thất bại: $e';
+      });
+    }
+  }
 
   @override
   Widget build(BuildContext context) => Scaffold(
@@ -221,24 +433,46 @@ class DemoLoginView extends StatelessWidget {
                     fontWeight: FontWeight.bold,
                   ),
                 ),
-                const SizedBox(height: 10),
-                const Text(
-                  'Phiên xem demo sinh viên SV20260001. Không yêu cầu mật khẩu và không phải đăng nhập thật.',
+                const SizedBox(height: 8),
+                Text(
+                  'Đăng nhập JWT vào ${widget.api.baseUrl}',
                   textAlign: TextAlign.center,
+                  style: const TextStyle(fontSize: 12, color: Color(0xFF64748B)),
                 ),
-                const SizedBox(height: 24),
-                SizedBox(
-                  width: double.infinity,
-                  child: FilledButton(
-                    onPressed: onLogin,
-                    child: const Text('Vào giao diện demo'),
+                const SizedBox(height: 20),
+                TextField(
+                  controller: _userCtrl,
+                  enabled: !_submitting,
+                  decoration: const InputDecoration(
+                    labelText: 'Tên đăng nhập (ví dụ: sv001)',
+                    border: OutlineInputBorder(),
                   ),
                 ),
                 const SizedBox(height: 12),
-                const Text(
-                  'Đăng nhập, quên mật khẩu và đổi mật khẩu thật sẽ khả dụng sau khi API xác thực được triển khai.',
-                  textAlign: TextAlign.center,
-                  style: TextStyle(fontSize: 12, color: Color(0xFF64748B)),
+                TextField(
+                  controller: _passCtrl,
+                  obscureText: true,
+                  enabled: !_submitting,
+                  decoration: const InputDecoration(
+                    labelText: 'Mật khẩu',
+                    border: OutlineInputBorder(),
+                  ),
+                  onSubmitted: (_) => _submit(),
+                ),
+                if (_error.isNotEmpty) ...[
+                  const SizedBox(height: 10),
+                  Text(
+                    _error,
+                    style: const TextStyle(color: Color(0xFFDC2626), fontSize: 12),
+                  ),
+                ],
+                const SizedBox(height: 18),
+                SizedBox(
+                  width: double.infinity,
+                  child: FilledButton(
+                    onPressed: _submitting ? null : _submit,
+                    child: Text(_submitting ? 'Đang đăng nhập…' : 'Đăng nhập'),
+                  ),
                 ),
               ],
             ),
@@ -269,8 +503,8 @@ class PreviewNotice extends StatelessWidget {
         Expanded(
           child: Text(
             demo
-                ? 'DỮ LIỆU DEMO: hồ sơ, ví và giao dịch tổng hợp. Không có PIN, chữ ký hoặc thanh toán thật.'
-                : 'Bản xem trước giao diện. Chưa có phiên đăng nhập hoặc dữ liệu thẻ, ví và giao dịch.',
+                ? 'ĐÃ KẾT NỐI SMART-CARD-BE: Số dư, thẻ, PIN và thanh toán đều đồng bộ thực với MySQL & Simulator qua Backend.'
+                : 'Đang chờ dữ liệu từ smart-card-BE.',
             style: const TextStyle(
               fontSize: 12,
               color: Color(0xFF355D99),
@@ -485,8 +719,15 @@ class StudentCardPreview extends StatelessWidget {
 }
 
 class CardView extends StatelessWidget {
-  const CardView({super.key, required this.data});
+  const CardView({
+    super.key,
+    required this.data,
+    this.onScan,
+    this.onChangePin,
+  });
   final DemoStudentData? data;
+  final VoidCallback? onScan;
+  final VoidCallback? onChangePin;
 
   @override
   Widget build(BuildContext context) => Column(
@@ -511,8 +752,8 @@ class CardView extends StatelessWidget {
               const SizedBox(height: 15),
               InfoRow(label: 'Số thẻ', value: data!.currentCard?.number ?? '—'),
               InfoRow(
-                label: 'Trạng thái demo',
-                value: data!.currentCard?.status ?? 'UNKNOWN',
+                label: 'Trạng thái',
+                value: data!.currentCard?.status ?? 'CHƯA CẤP THẺ',
               ),
               InfoRow(
                 label: 'Ngày cấp',
@@ -525,29 +766,36 @@ class CardView extends StatelessWidget {
                   label: 'Thẻ cũ',
                   value: '${data!.cards.length - 1} thẻ đã thay thế',
                 ),
-              const SizedBox(height: 8),
-              const Text(
-                'Trạng thái chỉ là dữ liệu lịch sử demo; không có xác minh PIN hoặc ký bằng thẻ.',
-                style: TextStyle(
-                  fontSize: 11,
-                  color: Color(0xFF8795A8),
-                  height: 1.5,
-                ),
-              ),
             ],
           ),
         ),
-      if (data != null) const SizedBox(height: 16),
-      if (data != null)
-        const SurfaceCard(
+      if (data != null && data!.currentCard != null) const SizedBox(height: 16),
+      if (data != null && data!.currentCard != null)
+        SurfaceCard(
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
-              SectionTitle('Bảo mật thẻ', icon: Icons.shield_outlined),
-              SizedBox(height: 12),
-              Text('PIN được xử lý bên trong Java Card. Kênh APDU/PIN chưa được phê duyệt nên ứng dụng demo không yêu cầu hoặc lưu PIN.', style: TextStyle(fontSize: 12, color: Color(0xFF64748B))),
-              SizedBox(height: 12),
-              FilledButton(onPressed: null, child: Text('Đổi PIN · chưa khả dụng')),
+              const SectionTitle('Bảo mật thẻ (qua Backend)', icon: Icons.shield_outlined),
+              const SizedBox(height: 12),
+              const Text(
+                'Mọi lệnh kiểm tra thẻ và đổi PIN đi qua smart-card-BE tới Java Card Simulator.',
+                style: TextStyle(fontSize: 12, color: Color(0xFF64748B)),
+              ),
+              const SizedBox(height: 12),
+              Wrap(
+                spacing: 10,
+                runSpacing: 8,
+                children: [
+                  OutlinedButton(
+                    onPressed: onScan,
+                    child: const Text('Quét thẻ'),
+                  ),
+                  FilledButton(
+                    onPressed: onChangePin,
+                    child: const Text('Đổi mã PIN'),
+                  ),
+                ],
+              ),
             ],
           ),
         ),
@@ -609,9 +857,15 @@ class WalletView extends StatelessWidget {
 }
 
 class ProfileView extends StatelessWidget {
-  const ProfileView({super.key, required this.data, required this.onLogout});
+  const ProfileView({
+    super.key,
+    required this.data,
+    required this.onLogout,
+    this.onUnlockProfile,
+  });
   final DemoStudentData? data;
   final VoidCallback onLogout;
+  final VoidCallback? onUnlockProfile;
 
   @override
   Widget build(BuildContext context) => Column(
@@ -620,7 +874,7 @@ class ProfileView extends StatelessWidget {
         const EmptyState(
           icon: Icons.person_outline,
           title: 'Chưa đăng nhập',
-          detail: 'Hồ sơ chỉ hiển thị khi chức năng xác thực sinh viên được hoàn tất.',
+          detail: 'Hồ sơ chỉ hiển thị sau khi đăng nhập JWT.',
         )
       else
         SurfaceCard(
@@ -628,7 +882,7 @@ class ProfileView extends StatelessWidget {
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
               const SectionTitle(
-                'Hồ sơ sinh viên demo',
+                'Hồ sơ sinh viên',
                 icon: Icons.person_outline,
               ),
               const SizedBox(height: 18),
@@ -639,6 +893,14 @@ class ProfileView extends StatelessWidget {
               InfoRow(label: 'Ngành', value: data!.student.major),
               InfoRow(label: 'Lớp', value: data!.student.className),
               InfoRow(label: 'Trạng thái', value: data!.student.status),
+              if (data!.currentCard != null && onUnlockProfile != null) ...[
+                const SizedBox(height: 14),
+                FilledButton.icon(
+                  onPressed: onUnlockProfile,
+                  icon: const Icon(Icons.lock_open),
+                  label: const Text('Xác thực PIN để giải mã hồ sơ'),
+                ),
+              ],
             ],
           ),
         ),
@@ -647,26 +909,8 @@ class ProfileView extends StatelessWidget {
         OutlinedButton.icon(
           onPressed: onLogout,
           icon: const Icon(Icons.logout),
-          label: const Text('Thoát phiên xem demo'),
+          label: const Text('Đăng xuất'),
         ),
-      const SurfaceCard(
-        child: Row(
-          children: [
-            Icon(Icons.lock_outline, color: blue),
-            SizedBox(width: 12),
-            Expanded(
-              child: Text(
-                'Phiên demo chỉ đọc; không phải đăng nhập hoặc ủy quyền thật.',
-                style: TextStyle(
-                  fontSize: 12,
-                  color: Color(0xFF67788F),
-                  height: 1.4,
-                ),
-              ),
-            ),
-          ],
-        ),
-      ),
     ],
   );
 }
